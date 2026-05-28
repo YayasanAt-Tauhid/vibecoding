@@ -80,7 +80,6 @@ export async function getPreviewUrl(projectId) {
   return r.json()
 }
 
-// Streaming chat — callback onChunk(text), onDone({appliedFiles}), onError(msg)
 export async function sendChatStream(projectId, message, history, currentFile, currentContent, onChunk, onDone, onError) {
   const token = localStorage.getItem('vc_token');
   const response = await fetch(`/api/projects/${projectId}/chat/stream`, {
@@ -117,7 +116,6 @@ export async function sendChatStream(projectId, message, history, currentFile, c
   }
 }
 
-// Chat history dari DB
 export async function getChatHistory(projectId) {
   const r = await fetch(`/api/projects/${projectId}/chat-history`, { headers: headers() })
   return r.json()
@@ -155,4 +153,42 @@ export async function pullGithub(projectId) {
     method: 'POST', headers: headers()
   })
   return r.json()
+}
+
+// Cloudflare Pages deploy
+export async function getDeployment(projectId) {
+  const r = await fetch(`${BASE}/projects/${projectId}/deployment`, { headers: headers() })
+  return r.json()
+}
+
+export async function deployProjectStream(projectId, onProgress, onDone, onError) {
+  const response = await fetch(`${BASE}/projects/${projectId}/deploy`, {
+    method: 'POST',
+    headers: headers(),
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({ error: 'Request gagal: ' + response.status }));
+    onError(err.error || 'Request gagal: ' + response.status);
+    return;
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop();
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const obj = JSON.parse(trimmed);
+        if (obj.step === 'done') onDone(obj);
+        else if (obj.step === 'error') onError(obj.message || 'Deploy gagal');
+        else onProgress(obj);
+      } catch {}
+    }
+  }
 }

@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
-import { getFileTree, getFile, saveFile, sendChatStream, buildProjectStream, getChatHistory, clearChatHistory } from '../api.js'
+import { getFileTree, getFile, saveFile, sendChatStream, buildProjectStream, getChatHistory, clearChatHistory, deployProjectStream, getDeployment } from '../api.js'
 import GithubPanel from './GithubPanel.jsx'
 
 export default function IDE({ project, user, onBack, onLogout }) {
@@ -14,12 +14,20 @@ export default function IDE({ project, user, onBack, onLogout }) {
   const [buildLog, setBuildLog] = useState([])
   const [previewUrl, setPreviewUrl] = useState('')
   const [showPreview, setShowPreview] = useState(false)
+  const [deploying, setDeploying] = useState(false)
+  const [deployUrl, setDeployUrl] = useState('')
   const chatEndRef = useRef()
 
   useEffect(() => {
     loadTree()
     loadChatHistory()
+    loadDeployment()
   }, [project.id])
+
+  async function loadDeployment() {
+    const data = await getDeployment(project.id)
+    if (data?.deployed) setDeployUrl(data.url)
+  }
 
   async function loadChatHistory() {
     const data = await getChatHistory(project.id)
@@ -55,7 +63,6 @@ export default function IDE({ project, user, onBack, onLogout }) {
     setChat(prev => [...prev, { role: 'user', content: msg, ts: Math.floor(Date.now()/1000) }])
     setAiLoading(true)
 
-    // Tambah placeholder streaming
     setChat(prev => [...prev, { role: 'assistant', content: '', streaming: true }])
 
     let fullText = ''
@@ -63,7 +70,6 @@ export default function IDE({ project, user, onBack, onLogout }) {
     try {
       await sendChatStream(
         project.id, msg, historySnapshot, openFile, content,
-        // onChunk — append teks satu per satu
         (chunk) => {
           fullText += chunk
           setChat(prev => {
@@ -73,7 +79,6 @@ export default function IDE({ project, user, onBack, onLogout }) {
             return copy
           })
         },
-        // onDone — finalize, apply files
         async ({ appliedFiles, pushResult }) => {
           setChat(prev => {
             const copy = [...prev]
@@ -94,7 +99,6 @@ export default function IDE({ project, user, onBack, onLogout }) {
           }
           setAiLoading(false)
         },
-        // onError
         (errMsg) => {
           setChat(prev => {
             const copy = [...prev]
@@ -148,6 +152,35 @@ export default function IDE({ project, user, onBack, onLogout }) {
     }
   }
 
+  async function handleDeploy() {
+    if (deploying) return
+    setDeploying(true)
+    setBuildMsg('☁️ Memulai deploy ke Cloudflare...')
+    setBuildLog([])
+    try {
+      await deployProjectStream(
+        project.id,
+        (progress) => {
+          setBuildMsg(progress.message)
+          setBuildLog(prev => [...prev, progress.message])
+        },
+        (result) => {
+          setBuildMsg('✅ Deploy berhasil!')
+          setBuildLog(prev => [...prev, '✅ Deploy berhasil!'])
+          setDeployUrl(result.url)
+          setDeploying(false)
+        },
+        (errMsg) => {
+          setBuildMsg('❌ ' + errMsg)
+          setBuildLog(prev => [...prev, '❌ ' + errMsg])
+          setDeploying(false)
+        }
+      )
+    } catch (err) {
+      setBuildMsg('❌ Error: ' + err.message)
+      setDeploying(false)
+    }
+  }
 
   return (
     <div style={{ height:'100vh', display:'flex', flexDirection:'column', background:'#0d1117' }}>
@@ -162,11 +195,30 @@ export default function IDE({ project, user, onBack, onLogout }) {
           <button onClick={handleBuild} disabled={building} style={btnStyle('#238636', '#2ea043')}>
             {building ? '⏳ Building...' : '🚀 Build & Preview'}
           </button>
+          <button
+            onClick={handleDeploy}
+            disabled={deploying}
+            title={!previewUrl && !deployUrl ? 'Build dulu sebelum deploy' : 'Deploy ke Cloudflare Pages'}
+            style={btnStyle('#7c3aed', '#8b5cf6')}>
+            {deploying ? '⏳ Deploying...' : '🌐 Deploy'}
+          </button>
           <button onClick={onLogout} style={btnStyle('#21262d', '#30363d')}>Keluar</button>
         </div>
       </div>
 
-      {/* Build progress */}
+      {/* Live deploy URL bar */}
+      {deployUrl && (
+        <div style={{ background:'#0d1117', borderBottom:'1px solid #30363d', padding:'5px 14px', display:'flex', alignItems:'center', gap:8 }}>
+          <span style={{ fontSize:11, color:'#8b949e' }}>🌐 Live:</span>
+          <a href={deployUrl} target="_blank" rel="noreferrer"
+            style={{ fontSize:12, color:'#58a6ff', textDecoration:'none', fontFamily:'monospace' }}>
+            {deployUrl}
+          </a>
+          <span style={{ fontSize:10, color:'#484f58' }}>— Cloudflare Pages</span>
+        </div>
+      )}
+
+      {/* Build / deploy progress */}
       {(buildMsg || buildLog.length > 0) && (
         <div style={{ background:'#161b22', borderBottom:'1px solid #30363d', padding:'8px 14px' }}>
           <div style={{ fontSize:12, color: buildMsg.includes('❌') ? '#f85149' : buildMsg.includes('✅') ? '#3fb950' : '#e3b341', marginBottom: buildLog.length > 1 ? 6 : 0 }}>
@@ -198,13 +250,11 @@ export default function IDE({ project, user, onBack, onLogout }) {
           <GithubPanel projectId={project.id} onPushResult={(msg) => setBuildMsg('🐙 ' + msg)} />
         </div>
 
-        {/* GitHub Panel di sidebar kiri */}
-
         <div style={{ flex:1, display:'flex', flexDirection:'column', overflow:'hidden' }}>
           {openFile ? (
             <textarea value={content} onChange={e=>setContent(e.target.value)}
               style={{ flex:1, background:'#0d1117', color:'#c9d1d9', border:'none', padding:16,
-                fontFamily:'\'Courier New\', Consolas, monospace', fontSize:13, lineHeight:1.6,
+                fontFamily:"'Courier New', Consolas, monospace", fontSize:13, lineHeight:1.6,
                 resize:'none', tabSize:2, outline:'none' }}
               spellCheck={false} />
           ) : (
@@ -253,7 +303,6 @@ export default function IDE({ project, user, onBack, onLogout }) {
               </div>
             )}
             {chat.map((m, i) => {
-              // Garis pemisah antara history lama dan sesi baru
               const isFirstNew = i > 0 && chat[i-1]?.fromDb && !m.fromDb
               const timeStr = m.ts ? new Date(m.ts * 1000).toLocaleTimeString('id-ID', { hour:'2-digit', minute:'2-digit' }) : ''
               return (
@@ -337,5 +386,5 @@ function getFileIcon(name) {
 }
 
 function btnStyle(bg, hover) {
-  return { padding:'6px 12px', background:bg, border:'none', borderRadius:6, color:'#fff', fontSize:12, fontWeight:600 }
+  return { padding:'6px 12px', background:bg, border:'none', borderRadius:6, color:'#fff', fontSize:12, fontWeight:600, cursor:'pointer' }
 }

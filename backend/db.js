@@ -6,16 +6,13 @@ import { fileURLToPath } from 'url';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DB_PATH = join(__dirname, '../data/vibecoding.db');
 
-// Pastikan folder data ada
 mkdirSync(join(__dirname, '../data'), { recursive: true });
 
 const db = new Database(DB_PATH);
 
-// Aktifkan WAL mode — lebih cepat untuk concurrent reads
 db.pragma('journal_mode = WAL');
 db.pragma('foreign_keys = ON');
 
-// ── SCHEMA ────────────────────────────────────────────
 db.exec(`
   CREATE TABLE IF NOT EXISTS users (
     username    TEXT PRIMARY KEY,
@@ -53,9 +50,15 @@ db.exec(`
     connected_at  INTEGER NOT NULL DEFAULT (unixepoch()),
     last_pushed   INTEGER
   );
+
+  CREATE TABLE IF NOT EXISTS cf_deployments (
+    project_id      TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    cf_project_name TEXT NOT NULL,
+    deployment_url  TEXT,
+    deployed_at     INTEGER NOT NULL DEFAULT (unixepoch())
+  );
 `);
 
-// ── USER QUERIES ──────────────────────────────────────
 export const userDb = {
   find: (username) => db.prepare('SELECT * FROM users WHERE username = ?').get(username),
   create: (username, password, role = 'user') =>
@@ -65,7 +68,6 @@ export const userDb = {
   changeRole: (username, role) => db.prepare('UPDATE users SET role = ? WHERE username = ?').run(role, username),
 };
 
-// ── PROJECT QUERIES ───────────────────────────────────
 export const projectDb = {
   list: (owner, role) => role === 'admin'
     ? db.prepare('SELECT * FROM projects ORDER BY updated_at DESC').all()
@@ -78,9 +80,7 @@ export const projectDb = {
   rename: (id, name) => db.prepare('UPDATE projects SET name = ?, updated_at = unixepoch() WHERE id = ?').run(name, id),
 };
 
-// ── CHAT HISTORY QUERIES ──────────────────────────────
 export const chatDb = {
-  // Ambil N pesan terakhir untuk konteks AI
   getRecent: (projectId, limit = 10) =>
     db.prepare(`
       SELECT role, content FROM chat_history
@@ -88,7 +88,6 @@ export const chatDb = {
       ORDER BY created_at DESC LIMIT ?
     `).all(projectId, limit).reverse(),
 
-  // Ambil semua untuk ditampilkan di UI
   getAll: (projectId) =>
     db.prepare(`
       SELECT id, role, content, created_at FROM chat_history
@@ -99,7 +98,6 @@ export const chatDb = {
   add: (projectId, role, content) =>
     db.prepare('INSERT INTO chat_history (project_id, role, content) VALUES (?, ?, ?)').run(projectId, role, content),
 
-  // Hapus history lama — simpan 100 pesan terakhir per project
   prune: (projectId) => db.prepare(`
     DELETE FROM chat_history WHERE project_id = ? AND id NOT IN (
       SELECT id FROM chat_history WHERE project_id = ? ORDER BY created_at DESC LIMIT 100
@@ -109,7 +107,6 @@ export const chatDb = {
   clear: (projectId) => db.prepare('DELETE FROM chat_history WHERE project_id = ?').run(projectId),
 };
 
-// ── GITHUB QUERIES ───────────────────────────────────
 export const githubDb = {
   get: (projectId) => db.prepare('SELECT * FROM github_connections WHERE project_id = ?').get(projectId),
   connect: (projectId, repoUrl, repoName, branch, accessToken) =>
@@ -123,6 +120,20 @@ export const githubDb = {
     `).run(projectId, repoUrl, repoName, branch, accessToken),
   disconnect: (projectId) => db.prepare('DELETE FROM github_connections WHERE project_id = ?').run(projectId),
   updatePushed: (projectId) => db.prepare('UPDATE github_connections SET last_pushed = unixepoch() WHERE project_id = ?').run(projectId),
+};
+
+export const deploymentDb = {
+  get: (projectId) => db.prepare('SELECT * FROM cf_deployments WHERE project_id = ?').get(projectId),
+  upsert: (projectId, cfProjectName, deploymentUrl) =>
+    db.prepare(`
+      INSERT INTO cf_deployments (project_id, cf_project_name, deployment_url)
+      VALUES (?, ?, ?)
+      ON CONFLICT(project_id) DO UPDATE SET
+        cf_project_name = excluded.cf_project_name,
+        deployment_url  = excluded.deployment_url,
+        deployed_at     = unixepoch()
+    `).run(projectId, cfProjectName, deploymentUrl),
+  delete: (projectId) => db.prepare('DELETE FROM cf_deployments WHERE project_id = ?').run(projectId),
 };
 
 console.log(`[DB] SQLite ready: ${DB_PATH}`);

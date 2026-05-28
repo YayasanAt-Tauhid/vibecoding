@@ -1,5 +1,6 @@
 import express from 'express';
-import { userDb, projectDb, chatDb, githubDb } from './db.js';
+import { userDb, projectDb, chatDb, githubDb, deploymentDb } from './db.js';
+import { ensureCFProject, deployCFPages } from './deploy.js';
 import cors from 'cors';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
@@ -21,7 +22,6 @@ const CLAUDE_PROXY = 'http://127.0.0.1:9090/v1/messages';
 const PREVIEW_BASE_PORT = 3300;
 const MAX_PREVIEW_SLOTS = 5;
 
-// Init admin user jika belum ada
 const existingAdmin = userDb.find('admin');
 if (!existingAdmin) {
   const adminHash = bcrypt.hashSync('admin123', 10);
@@ -32,7 +32,6 @@ if (!existingAdmin) {
 app.use(cors({ origin: '*' }));
 app.use(express.json({ limit: '10mb' }));
 
-// Serve preview static files
 app.use('/preview', (req, res, next) => {
   const parts = req.path.split('/').filter(Boolean);
   const projectId = parts[0];
@@ -48,7 +47,6 @@ app.use('/preview', (req, res, next) => {
   }
 });
 
-// Auth middleware
 function auth(req, res, next) {
   const token = req.headers.authorization?.split(' ')[1];
   if (!token) return res.status(401).json({ error: 'No token' });
@@ -91,10 +89,8 @@ app.post('/api/projects', auth, async (req, res) => {
   const projectDir = join(PROJECTS_DIR, id);
   mkdirSync(projectDir, { recursive: true });
 
-  // Simpan ke database
   projectDb.create(id, name, req.user.username, template);
 
-  // Init template files
   const srcDir = join(projectDir, 'src');
   mkdirSync(srcDir, { recursive: true });
   mkdirSync(join(projectDir, 'public'), { recursive: true });
@@ -214,12 +210,10 @@ app.post('/api/projects/:id/files', auth, (req, res) => {
   res.json({ message: 'File dibuat', path: filePath });
 });
 
-
 // ── SMART CONTEXT SELECTION ───────────────────────────
 function buildSmartContext(projectDir, message, currentFile, currentContent) {
   const allFiles = [];
 
-  // 1. Kumpulkan semua file (nama + path saja dulu)
   function walkDir(dir, base, depth = 0) {
     if (depth > 4) return;
     for (const name of readdirSync(dir)) {
@@ -235,21 +229,17 @@ function buildSmartContext(projectDir, message, currentFile, currentContent) {
   }
   walkDir(projectDir, projectDir);
 
-  // 2. Tentukan file mana yang relevan
   const msgLower = message.toLowerCase();
   const relevant = new Set();
 
-  // a) File yang sedang dibuka → SELALU ikut
   if (currentFile) relevant.add(currentFile);
 
-  // b) File yang disebut eksplisit di pesan user
   for (const f of allFiles) {
     if (msgLower.includes(f.name.toLowerCase()) || msgLower.includes(f.path.toLowerCase())) {
       relevant.add(f.path);
     }
   }
 
-  // c) Deteksi kata kunci → file yang kemungkinan terlibat
   const keywordMap = {
     'app': ['src/App.jsx', 'src/App.tsx', 'src/App.js'],
     'style': ['src/App.css', 'src/index.css'],
@@ -281,7 +271,6 @@ function buildSmartContext(projectDir, message, currentFile, currentContent) {
     }
   }
 
-  // d) Kalau tidak ada yang relevan terdeteksi → fallback ke file utama
   if (relevant.size === 0 || (relevant.size === 1 && relevant.has(currentFile))) {
     for (const f of allFiles) {
       if (['src/App.jsx','src/App.tsx','src/App.js'].includes(f.path)) relevant.add(f.path);
@@ -289,7 +278,6 @@ function buildSmartContext(projectDir, message, currentFile, currentContent) {
     }
   }
 
-  // e) Cek import di currentFile → tambahkan file yang di-import
   if (currentContent) {
     const importRegex = /import\s+.*?from\s+['"](\..*?)['"]/g;
     let m;
@@ -304,23 +292,18 @@ function buildSmartContext(projectDir, message, currentFile, currentContent) {
     }
   }
 
-  // 3. Bangun context string
-  // a) File tree (semua file, hanya nama)
   const fileTree = allFiles.map(f => `  ${f.path}`).join('\n');
 
-  // b) Isi file yang relevan saja
   let relevantContent = '';
   for (const f of allFiles) {
     if (!relevant.has(f.path)) continue;
     try {
       const fc = readFileSync(f.full, 'utf-8');
-      // Potong kalau terlalu panjang
       const snippet = fc.length > 6000 ? fc.slice(0, 6000) + '\n... [dipotong]' : fc;
       relevantContent += `\n\n=== ${f.path} ===\n${snippet}`;
     } catch {}
   }
 
-  // c) File tidak relevan → hanya sebut namanya
   const notRelevant = allFiles.filter(f => !relevant.has(f.path)).map(f => f.path);
   const notRelevantNote = notRelevant.length > 0
     ? `\n\nFile lain (tidak ditampilkan, minta jika perlu): ${notRelevant.join(', ')}`
@@ -334,7 +317,6 @@ function buildSmartContext(projectDir, message, currentFile, currentContent) {
     totalFiles: allFiles.length,
   };
 }
-
 
 // ── CHAT HISTORY ──────────────────────────────────────
 app.get('/api/projects/:id/chat-history', auth, (req, res) => {
@@ -381,14 +363,12 @@ ATURAN RESPONS:
 6. Jika hanya menjawab pertanyaan, jawab langsung tanpa blok FILE.
 7. Jika butuh file lain yang tidak ditampilkan, sebutkan nama filenya.`;
 
-  // Pakai history dari DB (lebih akurat dari client)
   const dbHistory = chatDb.getRecent(req.params.id, 10);
   const messages = [
     ...dbHistory.map(h => ({ role: h.role, content: h.content })),
     { role: 'user', content: message }
   ];
 
-  // Simpan pesan user
   chatDb.add(req.params.id, 'user', message);
 
   try {
@@ -400,12 +380,10 @@ ATURAN RESPONS:
     const data = await response.json();
     const text = data.content?.[0]?.text || data.error || 'Error';
 
-    // Simpan reply AI
     chatDb.add(req.params.id, 'assistant', text);
     chatDb.prune(req.params.id);
     projectDb.touch(req.params.id);
 
-    // Parse file blocks and auto-apply
     const fileRegex = /===FILE: (.+?)===\n([\s\S]+?)===ENDFILE===/g;
     const appliedFiles = [];
     let match;
@@ -422,7 +400,6 @@ ATURAN RESPONS:
     res.status(500).json({ error: e.message });
   }
 });
-
 
 // ── AI CHAT STREAM ────────────────────────────────────
 app.post('/api/projects/:id/chat/stream', auth, async (req, res) => {
@@ -454,17 +431,14 @@ ATURAN RESPONS:
 6. Jika hanya menjawab pertanyaan, jawab langsung tanpa blok FILE.
 7. Jika butuh file lain yang tidak ditampilkan, sebutkan nama filenya.`;
 
-  // Pakai history dari DB
   const dbHistory = chatDb.getRecent(req.params.id, 10);
   const messages = [
     ...dbHistory.map(h => ({ role: h.role, content: h.content })),
     { role: 'user', content: message }
   ];
 
-  // Simpan pesan user ke DB
   chatDb.add(req.params.id, 'user', message);
 
-  // SSE headers
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache',
@@ -510,15 +484,12 @@ ATURAN RESPONS:
             fullText += obj.text;
             sendEvent({ text: obj.text });
           }
-          if (obj.done && obj.fullText) {
-            fullText = obj.fullText;
-          }
-          if (obj.error) { sendEvent({ error: obj.error }); }
+          if (obj.done && obj.fullText) fullText = obj.fullText;
+          if (obj.error) sendEvent({ error: obj.error });
         } catch {}
       }
     }
 
-    // Parse & apply file blocks dari fullText
     const fileRegex = /===FILE: (.+?)===\n([\s\S]+?)===ENDFILE===/g;
     const appliedFiles = [];
     let match;
@@ -530,12 +501,10 @@ ATURAN RESPONS:
       appliedFiles.push(filePath.trim());
     }
 
-    // Simpan reply AI ke DB
     chatDb.add(req.params.id, 'assistant', fullText);
     chatDb.prune(req.params.id);
     projectDb.touch(req.params.id);
 
-    // Auto-push ke GitHub jika terhubung dan ada file yang diupdate
     let pushResult = null;
     if (appliedFiles.length > 0) {
       const conn = githubDb.get(req.params.id);
@@ -577,10 +546,7 @@ ATURAN RESPONS:
   res.end();
 });
 
-
 // ── GITHUB INTEGRATION ────────────────────────────────
-
-// Helper: jalankan git command di project dir
 async function gitExec(projectDir, args, env = {}) {
   return new Promise((resolve, reject) => {
     const proc = spawn('git', args, {
@@ -597,7 +563,6 @@ async function gitExec(projectDir, args, env = {}) {
   });
 }
 
-// Helper: build remote URL dengan token
 function buildAuthUrl(repoUrl, token) {
   try {
     const url = new URL(repoUrl);
@@ -609,7 +574,6 @@ function buildAuthUrl(repoUrl, token) {
   }
 }
 
-// GET /api/projects/:id/github — status koneksi
 app.get('/api/projects/:id/github', auth, (req, res) => {
   const conn = githubDb.get(req.params.id);
   if (!conn) return res.json({ connected: false });
@@ -622,7 +586,6 @@ app.get('/api/projects/:id/github', auth, (req, res) => {
   });
 });
 
-// POST /api/projects/:id/github/connect — sambungkan repo
 app.post('/api/projects/:id/github/connect', auth, async (req, res) => {
   const { repoUrl, accessToken, branch = 'main' } = req.body;
   if (!repoUrl || !accessToken) return res.status(400).json({ error: 'repoUrl dan accessToken wajib' });
@@ -635,7 +598,6 @@ app.post('/api/projects/:id/github/connect', auth, async (req, res) => {
   const projectDir = join(PROJECTS_DIR, req.params.id);
 
   try {
-    // Validasi token dengan hit GitHub API
     const repoPath = repoUrl.replace('https://github.com/', '').replace('.git', '');
     const checkRes = await fetch(`https://api.github.com/repos/${repoPath}`, {
       headers: { Authorization: `token ${accessToken}`, 'User-Agent': 'VibeCoding' }
@@ -646,19 +608,16 @@ app.post('/api/projects/:id/github/connect', auth, async (req, res) => {
     const defaultBranch = repoData.default_branch || 'main';
     const useBranch = branch || defaultBranch;
 
-    // Init git jika belum
     const gitDir = join(projectDir, '.git');
     if (!existsSync(gitDir)) {
       await gitExec(projectDir, ['init']);
       await gitExec(projectDir, ['checkout', '-b', useBranch]);
     }
 
-    // Set remote
     const authUrl = buildAuthUrl(repoUrl.endsWith('.git') ? repoUrl : repoUrl + '.git', accessToken);
     try { await gitExec(projectDir, ['remote', 'remove', 'origin']); } catch {}
     await gitExec(projectDir, ['remote', 'add', 'origin', authUrl]);
 
-    // Simpan ke DB (simpan token terenkripsi - untuk sekarang plain, bisa ditingkatkan)
     githubDb.connect(req.params.id, repoUrl, repoName, useBranch, accessToken);
 
     res.json({ message: 'Berhasil terhubung ke GitHub!', repoName, branch: useBranch });
@@ -667,13 +626,11 @@ app.post('/api/projects/:id/github/connect', auth, async (req, res) => {
   }
 });
 
-// DELETE /api/projects/:id/github — disconnect
 app.delete('/api/projects/:id/github', auth, (req, res) => {
   githubDb.disconnect(req.params.id);
   res.json({ message: 'GitHub disconnected' });
 });
 
-// POST /api/projects/:id/github/push — push ke GitHub
 app.post('/api/projects/:id/github/push', auth, async (req, res) => {
   const { message: commitMsg = 'Update via VibeCoding' } = req.body;
   const conn = githubDb.get(req.params.id);
@@ -683,28 +640,19 @@ app.post('/api/projects/:id/github/push', auth, async (req, res) => {
   const authUrl = buildAuthUrl(conn.repo_url.endsWith('.git') ? conn.repo_url : conn.repo_url + '.git', conn.access_token);
 
   try {
-    // Stage semua file (kecuali node_modules dan dist)
     await gitExec(projectDir, ['add', '-A', '--', ':!node_modules', ':!dist']);
-
-    // Cek apakah ada yang berubah
     const status = await gitExec(projectDir, ['status', '--porcelain']);
     if (!status) return res.json({ message: 'Tidak ada perubahan untuk di-push', noChanges: true });
-
-    // Commit
     await gitExec(projectDir, ['commit', '-m', commitMsg], {
       GIT_AUTHOR_NAME: req.user.username,
       GIT_AUTHOR_EMAIL: `${req.user.username}@vibecoding`,
       GIT_COMMITTER_NAME: 'VibeCoding',
       GIT_COMMITTER_EMAIL: 'bot@vibecoding',
     });
-
-    // Push
     await gitExec(projectDir, ['push', authUrl, conn.branch, '--force-with-lease']);
     githubDb.updatePushed(req.params.id);
-
     res.json({ message: `✅ Push berhasil ke ${conn.repo_name}:${conn.branch}` });
   } catch (e) {
-    // Kalau gagal karena belum ada upstream — coba push set-upstream
     try {
       await gitExec(projectDir, ['push', '--set-upstream', authUrl, conn.branch]);
       githubDb.updatePushed(req.params.id);
@@ -715,7 +663,6 @@ app.post('/api/projects/:id/github/push', auth, async (req, res) => {
   }
 });
 
-// POST /api/projects/:id/github/pull — pull dari GitHub
 app.post('/api/projects/:id/github/pull', auth, async (req, res) => {
   const conn = githubDb.get(req.params.id);
   if (!conn) return res.status(400).json({ error: 'GitHub belum terhubung' });
@@ -725,10 +672,68 @@ app.post('/api/projects/:id/github/pull', auth, async (req, res) => {
 
   try {
     await gitExec(projectDir, ['fetch', authUrl, conn.branch]);
-    await gitExec(projectDir, ['reset', '--hard', `FETCH_HEAD`]);
+    await gitExec(projectDir, ['reset', '--hard', 'FETCH_HEAD']);
     res.json({ message: `✅ Pull berhasil dari ${conn.repo_name}:${conn.branch}` });
   } catch (e) {
     res.status(500).json({ error: e.message });
+  }
+});
+
+// ── CLOUDFLARE PAGES DEPLOY ───────────────────────────
+app.get('/api/projects/:id/deployment', auth, (req, res) => {
+  const deployment = deploymentDb.get(req.params.id);
+  if (!deployment) return res.json({ deployed: false });
+  res.json({
+    deployed: true,
+    url: deployment.deployment_url,
+    cfProjectName: deployment.cf_project_name,
+    deployedAt: deployment.deployed_at * 1000,
+  });
+});
+
+app.post('/api/projects/:id/deploy', auth, async (req, res) => {
+  const project = projectDb.find(req.params.id);
+  if (!project) return res.status(404).json({ error: 'Project tidak ditemukan' });
+  if (project.owner !== req.user.username && req.user.role !== 'admin')
+    return res.status(403).json({ error: 'Bukan project Anda' });
+
+  const distDir = join(PROJECTS_DIR, req.params.id, 'dist');
+  if (!existsSync(distDir))
+    return res.status(400).json({ error: 'Build dulu sebelum deploy (klik Build & Preview)' });
+
+  const CF_ACCOUNT_ID = process.env.CF_ACCOUNT_ID;
+  const CF_API_TOKEN = process.env.CF_API_TOKEN;
+  if (!CF_ACCOUNT_ID || !CF_API_TOKEN)
+    return res.status(500).json({ error: 'CF_ACCOUNT_ID dan CF_API_TOKEN belum dikonfigurasi di server' });
+
+  res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Transfer-Encoding': 'chunked' });
+  const send = (obj) => res.write(JSON.stringify(obj) + '\n');
+
+  const cfProjectName = `vc-${req.params.id}`;
+
+  try {
+    send({ step: 'init', message: '☁️ Menghubungkan ke Cloudflare Pages...' });
+    await ensureCFProject(cfProjectName, CF_ACCOUNT_ID, CF_API_TOKEN);
+    send({ step: 'project', message: '✅ CF Pages project siap' });
+
+    send({ step: 'uploading', message: '⬆️ Mengupload file ke Cloudflare...' });
+    await deployCFPages(distDir, cfProjectName, CF_ACCOUNT_ID, CF_API_TOKEN);
+
+    const deploymentUrl = `https://${cfProjectName}.pages.dev`;
+    deploymentDb.upsert(req.params.id, cfProjectName, deploymentUrl);
+
+    res.end(JSON.stringify({
+      step: 'done',
+      success: true,
+      message: '✅ Deploy berhasil!',
+      url: deploymentUrl,
+    }) + '\n');
+  } catch (e) {
+    res.end(JSON.stringify({
+      step: 'error',
+      success: false,
+      message: '❌ Deploy gagal: ' + e.message,
+    }) + '\n');
   }
 });
 
@@ -770,7 +775,6 @@ app.get('/api/projects/:id/preview-url', auth, (req, res) => {
 // ── HEALTH ────────────────────────────────────────────
 app.get('/api/health', (req, res) => res.json({ status: 'ok', uptime: process.uptime() }));
 
-// Serve frontend
 app.use(express.static('/home/attauhid/vibecoding/frontend/dist'));
 app.get('*', (req, res) => {
   if (!req.path.startsWith('/api') && !req.path.startsWith('/preview')) {
@@ -779,5 +783,3 @@ app.get('*', (req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => console.log(`[VibeCoding Backend] http://0.0.0.0:${PORT}`));
-
-// Serve frontend static files (harus di paling bawah sebelum listen)
